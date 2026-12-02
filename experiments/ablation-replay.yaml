@@ -15,17 +15,37 @@ repetitions: 33
 base:
   model: openai/gpt-4o-mini-2024-07-18
   llm_backend: openrouter
-factor_order: [shadow, l1fit, explain, richlog, conn, kg, kgsafe, gnn]
+factor_order: [shadow, l1fit, l1win, explain, richlog, conn, kg, kgsafe, gnn, gnnsafe,
+               suppress, ctx, promptsafe]
 factors:
   shadow:  {enforcement: log_only}
   l1fit:   {iforest_fit: warmup, iforest_threshold_quantile: 0.01}
+  # Camada 1 com 15 features por IP em janela deslizante; limiar calibrado
+  # fora do treino (20% finais do aquecimento) e margem de 1 IQR, escolhida
+  # com ips.calibrate (J de Youden) na rep 1 do piloto e avaliada na rep 2.
+  l1win:   {requires: [l1fit], iforest_feature_set: windowed, iforest_cal_split: 0.2,
+            iforest_threshold_margin_iqr: 1.0}
   explain: {explain: true}
   richlog: {rich_log: true}
   conn:    {conn_telemetry: true}
   kg:      {knowledge_graph: true}
   kgsafe:  {requires: [kg], kg_strict: true}
   gnn:     {gnn: true}
+  gnnsafe: {requires: [gnn], gnn_safe: true}
+  suppress:   {suppress_blocked_active: true}
+  ctx:        {context_mode: ranked_summary}
+  promptsafe: {llm_hardened_prompt: true, llm_min_confidence: 0.7}
 design: [baseline, isolated, cumulative, leave_one_out]
 arms:
   llm_only: {layer1: none, enforcement: log_only}
+  # Benchmark da Camada 1 (compare com a configuracao +l1fit+l1win): mesmo
+  # treino/limiar, trocando o conjunto de features (l1_lexical) ou o modelo.
+  l1_lexical: {iforest_fit: warmup, iforest_threshold_quantile: 0.01,
+               iforest_feature_set: lexical, iforest_cal_split: 0.2}
+  # Margens calibradas como a do l1win (rep 1 do piloto); a do LOF ficou no
+  # limite da grade e a do OCSVM nao generalizou: recalibrar com mais reps.
+  l1_lof:   {layer1: lof, iforest_fit: warmup, iforest_threshold_quantile: 0.01,
+             iforest_feature_set: windowed, iforest_cal_split: 0.2, iforest_threshold_margin_iqr: 24.0}
+  l1_ocsvm: {layer1: ocsvm, iforest_fit: warmup, iforest_threshold_quantile: 0.01,
+             iforest_feature_set: windowed, iforest_cal_split: 0.2, iforest_threshold_margin_iqr: 8.0}
 scenarios: [zap, slowloris, vulhub, csic]

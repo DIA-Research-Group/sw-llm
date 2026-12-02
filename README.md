@@ -89,6 +89,12 @@ Every improvement is a field of `ips/config.py::DetectorConfig`. **Defaults repr
 | Layer-1 refit | factor `l1fit` | `iforest_fit: warmup`, `iforest_threshold_quantile` | detector |
 | Rich log fields | factor `richlog` | `rich_log: true` (`request`, `host`, `request_length` shown to the LLM/KG) | detector |
 | Safe KG shortcut | factor `kgsafe` (requires `kg`) | `kg_strict: true` (`kg_margin`, `kg_common_feature_ratio`, `kg_provisional_ttl_s`) | detector |
+| Windowed Layer-1 features | factor `l1win` (requires `l1fit`) | `iforest_feature_set: windowed`, `iforest_cal_split`, `iforest_threshold_margin_iqr` | detector |
+| Safe GNN | factor `gnnsafe` (requires `gnn`) | `gnn_safe: true` (`gnn_holdout_frac`, `gnn_consecutive_slices`, ...) | detector |
+| #24 blocked-IP re-triggering | factor `suppress` | `suppress_blocked_active: true` | detector |
+| #25 ranked LLM context | factor `ctx` | `context_mode: ranked_summary` (`context_top_k`, `context_max_field_len`) | detector |
+| #28 hardened prompt | factor `promptsafe` | `llm_hardened_prompt: true`, `llm_min_confidence: 0.7` | detector |
+| Layer-1 benchmark | arms `l1_lexical`, `l1_lof`, `l1_ocsvm` | `iforest_feature_set: lexical`, `layer1: lof \| ocsvm` | comparison arm |
 | #19 non-LLM baseline | arms `crs_pl1`, `crs_pl2` | `proxy: crs`, `crs_paranoia`, `pipeline: observe` | comparison arm |
 | LLM-only ("brute force") | arm `llm_only` | `layer1: none` | comparison arm |
 | #17, #22, #16 | scenarios | `slowloris`, `vulhub`, `csic` (plus `zap`, `zap_legacy`) | scenario |
@@ -105,6 +111,13 @@ What each improvement does:
 *   **Layer-1 refit (`l1fit`).** The original `trafego_base.csv` covers only 7 routes, so the iForest flags most realistic benign requests. With `iforest_fit: warmup` the model is refitted on the logs of the benign warm-up period (`iforest_warmup_s`, default = the experiment's `warmup_s`; it keeps the CSV model if fewer than `iforest_min_warmup_samples` logs arrive). `iforest_threshold_quantile: 0.01` sets the decision threshold at that quantile of the warm-up scores (target FPR ≈ 1%). `detector_summary.json` records `iforest_fitted_on` and `iforest_threshold`.
 *   **Rich log fields (`richlog`).** Nginx always logs `request` (raw request line), `host` and `request_length`, so recorded traffic can be replayed with or without them. Nginx rejects some payloads (e.g. the CVE-2021-41773 traversal) with a 400 before parsing and leaves `request_uri` empty. The raw `request` line still carries the payload. By default these fields are stripped before detection (original behaviour); `rich_log: true` exposes them to the LLM and the KG.
 *   **Safe KG shortcut (`kgsafe`).** `kg_strict: true` makes the KG shortcut conservative: features present in more than `kg_common_feature_ratio` of IPs (and status/method features) get zero weight; a match also has to beat the similarity to known benign profiles by `kg_margin` (IPs the LLM judged benign feed a `BenignProfile`); a KG block is provisional (`kg_provisional_ttl_s`), and the IP is sent to the LLM again instead of being re-matched. Use `python -m ips.calibrate` (4.7) to choose `kg_similarity_threshold` without tuning on the evaluation data.
+*   **Windowed Layer 1 (`l1win`).** With only `request_time`, `status` and `body_bytes_sent`, application-layer attacks look like benign traffic once the iForest is refitted on real warm-up logs (pilot recall 0.01–0.12). `iforest_feature_set: windowed` (`ips/features.py`) scores each request with 15 features of its IP over the last `iforest_window_s` seconds: volume, URI diversity, 4xx/5xx rates, latency/size and the maximum lexical signals (URI length, special characters, entropy, payload classes from `TOKEN_PATTERNS`, scanner user-agent). `lexical` (13 per-request features) is the `l1_lexical` arm. Both need `iforest_fit: warmup`; before the warm-up model exists, logs carry no prediction. `iforest_cal_split` holds out the end of the warm-up to set the quantile threshold out of sample, and `iforest_threshold_margin_iqr` lowers it by k IQRs of those scores (with a 60 s warm-up the 1% quantile comes from ~30 windows). The margin was chosen with `ips.calibrate --metric iforest_recall --penalty-metric iforest_fpr` (Youden's J) on pilot rep 1 and evaluated on rep 2.
+*   **Layer-1 benchmark (arms `l1_lof`, `l1_ocsvm`).** `layer1: lof` (`LocalOutlierFactor(novelty=True)`) and `layer1: ocsvm` (`OneClassSVM`, RBF), both behind a `RobustScaler`, with the same features, training and threshold logic as `+l1fit+l1win`. They write the same `iforest_score`/`iforest_pred` columns, so the `iforest_*` metrics compare the three models directly.
+*   **Safe GNN (`gnnsafe`).** The GNN threshold is set on the last `gnn_holdout_frac` warm-up slices (outside training, also used for early stopping), with weight decay and dropout. An IP is flagged only after staying above the threshold for `gnn_consecutive_slices` slices, and nodes get payload-class and URI-entropy features.
+*   **Blocked-IP suppression (`suppress`).** In `active`/`ttl` mode the 403s served to a blocked IP kept opening windows and calling the LLM. `suppress_blocked_active: true` drops logs from blocked IPs before triggering, as shadow mode already did.
+*   **Ranked LLM context (`ctx`).** Instead of the first `max_context_logs` logs of the window (in arrival order), the LLM gets one summary row per IP (requests, rate, 4xx/5xx rates, distinct URIs, payload classes, Layer-1 flags, open connections) plus the `context_top_k` most suspicious requests, de-duplicated and with client-controlled fields truncated to `context_max_field_len`.
+*   **Hardened prompt (`promptsafe`).** Telemetry goes inside `<UNTRUSTED_LOGS>` delimiters (occurrences inside the logs are escaped), the prompt states benign-versus-malicious evidence rules, and the answer includes `confianca` (0–1). With `llm_min_confidence` set, a low-confidence (or missing-confidence) block is not applied; `windows.csv` records `confidence`, `confidence_gated` and the raw `llm_attack_detected`.
+*   **Enforcement safeguards (always on).** `allowlist_ips` (IPs or CIDRs) are never blocked; the blocklist is checked with `nginx -t` before reload and restored if the check fails (`reload_failed` in `enforcement.csv`).
 *   **OWASP CRS (#19).** ModSecurity + Core Rule Set sits *behind* the baseline Nginx (`proxy → CRS → Juice Shop`), so the log format is identical. Requests blocked by the WAF appear as 403. The LLM pipeline is off (`pipeline: observe`).
 
 ### 4.2 Experimental design
@@ -129,7 +142,7 @@ repetitions: 33
 seed: 42
 base:                     # DetectorConfig fields applied to every configuration
   model: openai/gpt-4o-mini-2024-07-18
-factor_order: [shadow, l1fit, explain, richlog, redis, conn, kg, kgsafe, gnn]
+factor_order: [shadow, l1fit, l1win, explain, richlog, redis, conn, kg, kgsafe, gnn, gnnsafe, suppress, ctx, promptsafe]
 factors:
   shadow: {enforcement: log_only}
   kg:     {knowledge_graph: true}

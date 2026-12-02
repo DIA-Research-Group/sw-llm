@@ -23,13 +23,19 @@ base:
   model: openai/gpt-4o-mini-2024-07-18   # #15: versao fixa do modelo
   llm_backend: openrouter
 
-factor_order: [shadow, l1fit, explain, richlog, redis, conn, kg, kgsafe, gnn]
+factor_order: [shadow, l1fit, l1win, explain, richlog, redis, conn, kg, kgsafe, gnn, gnnsafe,
+               suppress, ctx, promptsafe]
 factors:
   shadow:    # #18 – nao bloqueia, so registra o IP que seria bloqueado
     enforcement: log_only
   l1fit:     # correcao: iForest treinado no aquecimento + limiar por quantil
     iforest_fit: warmup
     iforest_threshold_quantile: 0.01
+  l1win:     # Camada 1 com 15 features por IP em janela deslizante; limiar fora do treino
+    requires: [l1fit]
+    iforest_feature_set: windowed
+    iforest_cal_split: 0.2
+    iforest_threshold_margin_iqr: 1.0   # ips.calibrate, J de Youden (piloto: rep 1 -> rep 2)
   explain:   # #15 – justificativa (XAI) antes da decisao
     explain: true
   richlog:   # correcao: LLM/KG veem request crua, Host e tamanho (ex.: URI rejeitada pelo Nginx)
@@ -45,6 +51,16 @@ factors:
     kg_strict: true
   gnn:       # #13 fase 4 – autoencoder de grafo (DOMINANT) em OU com o iForest
     gnn: true
+  gnnsafe:   # correcao: limiar fora do treino, regularizacao, persistencia, features lexicas
+    requires: [gnn]
+    gnn_safe: true
+  suppress:  # IPs ja bloqueados nao reabrem janelas tambem no modo active (#24)
+    suppress_blocked_active: true
+  ctx:       # contexto: resumo por IP + top-K requisicoes mais suspeitas (#25)
+    context_mode: ranked_summary
+  promptsafe: # prompt endurecido (prompt injection, criterios benignos) + confianca >= 0,7 (#28)
+    llm_hardened_prompt: true
+    llm_min_confidence: 0.7
 
 design: [baseline, isolated, cumulative, leave_one_out]
 
@@ -52,6 +68,25 @@ arms:
   llm_only:          # LLM puro ("forca bruta"): todo lote vai ao modelo
     layer1: none
     enforcement: log_only
+  l1_lexical:        # benchmark da Camada 1 (comparar com +l1fit+l1win): 13 features por requisicao
+    iforest_fit: warmup
+    iforest_threshold_quantile: 0.01
+    iforest_feature_set: lexical
+    iforest_cal_split: 0.2
+  l1_lof:            # mesmo treino/features de +l1fit+l1win, trocando o modelo
+    layer1: lof
+    iforest_fit: warmup
+    iforest_threshold_quantile: 0.01
+    iforest_feature_set: windowed
+    iforest_cal_split: 0.2
+    iforest_threshold_margin_iqr: 24.0  # limite da grade no piloto: recalibrar
+  l1_ocsvm:
+    layer1: ocsvm
+    iforest_fit: warmup
+    iforest_threshold_quantile: 0.01
+    iforest_feature_set: windowed
+    iforest_cal_split: 0.2
+    iforest_threshold_margin_iqr: 8.0   # nao generalizou no piloto: recalibrar
   crs_pl1:           # #19 – ModSecurity + OWASP CRS, paranoia 1
     proxy: crs
     crs_paranoia: 1
