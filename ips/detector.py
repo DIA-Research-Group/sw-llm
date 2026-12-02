@@ -26,7 +26,7 @@ import yaml
 from ips.config import DetectorConfig, dump_json
 from ips.enforcement import Enforcer, nginx_reloader
 from ips.layer2 import ACCOUNT_ERROR_EXIT, Decision, LLMAccountError, LLMAnalyst
-from ips.records import Labeler, llm_view, strip_rich
+from ips.records import Labeler, llm_view, ranked_summary, strip_rich
 from ips.sources import Clock, build_source
 from ips.telemetry import RunRecorder
 
@@ -50,10 +50,10 @@ class Detector:
         self.stop_requested = False
 
         self.layer1 = None
-        if cfg.layer1 == "iforest":
-            from ips.layer1 import IForestFilter
+        if cfg.layer1 != "none":
+            from ips.layer1 import Layer1Filter
 
-            self.layer1 = IForestFilter(cfg)
+            self.layer1 = Layer1Filter(cfg)
         self.analyst = LLMAnalyst(cfg) if cfg.pipeline == "hybrid" else None
 
         self.kg = None
@@ -84,7 +84,11 @@ class Detector:
     def setup(self) -> None:
         if self.layer1 is not None:
             n = self.layer1.fit_baseline()
-            log.info("iForest treinado com %d amostras legitimas", n)
+            if n:
+                log.info("Camada 1 (%s) treinada com %d amostras legitimas", self.cfg.layer1, n)
+            else:
+                log.info("Camada 1 (%s/%s): modelo sera treinado no aquecimento",
+                         self.cfg.layer1, self.cfg.iforest_feature_set)
         if hasattr(self.source, "wait_ready"):
             log.info("Aguardando fonte de logs (%s)...", self.cfg.log_buffer)
             self.source.wait_ready()
@@ -150,8 +154,12 @@ class Detector:
 
         # Modo shadow: IPs ja sinalizados nao disparam nem entram no contexto,
         # emulando o efeito do bloqueio sem interromper o trafego do atacante.
+        # suppress_blocked_active estende isso aos modos active/ttl, em que os
+        # 403 devolvidos ao IP bloqueado reabriam janelas e chamavam o LLM.
+        suppress = self.cfg.enforcement == "log_only" or self.cfg.suppress_blocked_active
+
         def suppressed(r: dict[str, Any]) -> bool:
-            return self.cfg.enforcement == "log_only" and self.enforcer.is_blocked(r.get("remote_addr"))
+            return suppress and self.enforcer.is_blocked(r.get("remote_addr"))
 
         candidates = [r for r in scored if not suppressed(r)]
         anomalies = [r for r in candidates if r.get("iforest_pred") or r.get("gnn_pred")]
@@ -210,7 +218,10 @@ class Detector:
         window = self.context
         self.context, self.collecting = [], False
         self.window_id += 1
-        sent = window[: self.cfg.max_context_logs]
+        if self.cfg.context_mode == "ranked_summary":
+            summary, sent = ranked_summary(window, self.cfg.context_top_k, self.cfg.context_max_field_len)
+        else:
+            summary, sent = [], window[: self.cfg.max_context_logs]
         row: dict[str, Any] = {
             "window_id": self.window_id, "trigger": self.window_trigger, "t_open": self.window_open_t,
             "n_logs_window": len(window), "n_logs_sent": len(sent),
@@ -236,10 +247,16 @@ class Detector:
                     self.enforcer.block(ip, "kg", self.window_id)
                 log.warning("[KG] assinatura conhecida (sim=%.2f) -> %s", sim, ip)
                 return
-        decision = self.analyst.analyze([llm_view(r) for r in sent])
-        self.record_decision(row, decision, "llm", sent)
+        if summary:
+            decision = self.analyst.analyze(summary + [llm_view(r, self.cfg.context_max_field_len) for r in sent],
+                                            header="Per-IP behavioural summary and most suspicious requests")
+        else:
+            decision = self.analyst.analyze([llm_view(r) for r in sent])
+        # o KG aprende com a janela inteira quando o LLM so viu um resumo dela
+        kg_context = window if summary else sent
+        self.record_decision(row, decision, "llm", kg_context)
         if self.kg is not None and decision.status == "ok" and not decision.attack_detected:
-            self.kg.benign_feedback(sent, self.clock.now())
+            self.kg.benign_feedback(kg_context, self.clock.now())
 
     def record_decision(self, row: dict[str, Any], d: Decision, source: str, context: list[dict[str, Any]]) -> None:
         self.clock.elapse(d.latency_s)
@@ -251,21 +268,30 @@ class Detector:
             prompt_tokens=d.prompt_tokens, completion_tokens=d.completion_tokens, total_tokens=d.total_tokens,
             cost_usd=d.cost_usd, latency_s=d.latency_s, status=d.status, attack_detected=d.attack_detected,
             target_ip=d.target_ip, target_label=self.labeler(d.target_ip) if d.target_ip else None,
-            attack_type=d.attack_type, explanation=d.explanation, error=d.error,
+            attack_type=d.attack_type, explanation=d.explanation, error=d.error, confidence=d.confidence,
         )
+        min_conf = self.cfg.llm_min_confidence
+        gated = (d.status == "ok" and d.attack_detected and d.target_ip is not None and min_conf is not None
+                 and (d.confidence is None or d.confidence < min_conf))
+        if gated:
+            # decisao final do sistema: nao bloquear (a resposta crua fica em llm_attack_detected)
+            row.update(attack_detected=False, confidence_gated=True, llm_attack_detected=True)
+            self.summary["confidence_gated"] += 1
         self.recorder.windows.write(row)
         if d.status != "ok":
             log.error("LLM falhou (%s): %s", d.status, d.error)
             return
         self.recorder.legacy.write({
             "Model": self.cfg.model, "Total_Tokens": d.total_tokens, "Latency_Seconds": d.latency_s,
-            "Blocked_IP": d.target_ip or "N/A", "Logs_in_Window": row["n_logs_sent"],
+            "Blocked_IP": (d.target_ip if not gated else None) or "N/A", "Logs_in_Window": row["n_logs_sent"],
             "Enforcement_Mode": self.cfg.enforcement,
         })
-        if d.attack_detected and d.target_ip:
+        if gated:
+            log.info("LLM sinalizou %s com confianca %s < %s: sem bloqueio", d.target_ip, d.confidence, min_conf)
+        elif d.attack_detected and d.target_ip:
             outcome = self.enforcer.block(d.target_ip, source, row["window_id"])
             log.warning("AMEACA confirmada (%s) -> %s [%s]", source, d.target_ip, outcome)
-            if self.kg is not None and outcome != "invalid_ip":
+            if self.kg is not None and outcome not in ("invalid_ip", "allowlisted"):
                 self.kg.feedback(d.target_ip, d, context, self.clock.now())
         else:
             log.info("LLM: sem ameaca conclusiva")
@@ -299,6 +325,9 @@ class Detector:
             "iforest_train_samples": getattr(self.layer1, "n_train", None),
             "iforest_fitted_on": getattr(self.layer1, "fitted_on", None),
             "iforest_threshold": getattr(self.layer1, "threshold", None),
+            "iforest_calibration_samples": getattr(self.layer1, "n_calibration", None),
+            "layer1_model": self.cfg.layer1,
+            "layer1_feature_set": self.cfg.iforest_feature_set if self.layer1 is not None else None,
             "gnn": self.gnn.summary() if self.gnn else None,
         })
         if self.kg is not None:

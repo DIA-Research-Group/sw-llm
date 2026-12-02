@@ -27,6 +27,7 @@ WINDOW_COLUMNS = [
     "model_returned", "provider", "generation_id", "system_fingerprint", "prompt_tokens",
     "completion_tokens", "total_tokens", "cost_usd", "latency_s", "status", "attack_detected",
     "target_ip", "target_label", "attack_type", "explanation", "kg_similarity", "error",
+    "confidence", "confidence_gated", "llm_attack_detected",
 ]
 ENFORCEMENT_COLUMNS = ["ts", "ip", "label", "action", "mode", "decision_source", "window_id", "expires_at"]
 CONNECTION_COLUMNS = ["ts", "remote_addr", "label", "open_connections"]

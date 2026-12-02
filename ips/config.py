@@ -40,7 +40,7 @@ class DetectorConfig:
 
     # --- Pipeline ------------------------------------------------------------
     pipeline: str = "hybrid"  # hybrid | observe (so registra; usado no braco CRS)
-    layer1: str = "iforest"  # iforest | none (none = LLM puro / forca bruta)
+    layer1: str = "iforest"  # iforest | lof | ocsvm | none (none = LLM puro / forca bruta)
     duration_s: float = 600.0
     poll_interval_s: float = 1.0
     batch_size: int = 500
@@ -60,9 +60,32 @@ class DetectorConfig:
     iforest_warmup_s: float = 60.0
     iforest_min_warmup_samples: int = 50
     iforest_threshold_quantile: float | None = None  # ex.: 0.01 -> ~1% FPR esperado
+    # Fracao final do aquecimento (ordem temporal) separada para calibrar o
+    # limiar fora do treino; 0 = quantil dos proprios escores de treino (original).
+    iforest_cal_split: float = 0.0
+    # Margem abaixo do limiar por quantil, em IQRs dos escores de calibracao
+    # (sem escala: vale para iForest, LOF e OCSVM). Com aquecimento curto o
+    # quantil sai de poucas dezenas de escores e fica alto demais.
+    iforest_threshold_margin_iqr: float = 0.0
+    # Features da Camada 1 (ips/features.py): basic (original, 3 numericas),
+    # lexical (13, por requisicao) ou windowed (15, por IP em janela deslizante).
+    # lexical/windowed exigem iforest_fit: warmup.
+    iforest_feature_set: str = "basic"
+    iforest_window_s: float = 10.0
+    lof_n_neighbors: int = 20
+    l1_max_train_samples: int = 5000  # teto de treino para LOF/OCSVM (custo n^2)
     volumetric_threshold: int = 30
     window_s: float = 5.0
     max_context_logs: int = 50
+    # Contexto enviado ao LLM: raw (original: os primeiros max_context_logs
+    # logs da janela) ou ranked_summary (resumo por IP + as context_top_k
+    # requisicoes mais suspeitas, com campos nao confiaveis truncados).
+    context_mode: str = "raw"
+    context_top_k: int = 15
+    context_max_field_len: int = 200
+    # IPs ja bloqueados nao disparam nem entram no contexto tambem nos modos
+    # active/ttl (no original so no shadow): os 403 do bloqueio reabriam janelas.
+    suppress_blocked_active: bool = False
 
     # --- Camada 2: LLM -------------------------------------------------------
     llm_backend: str = "openrouter"  # openrouter | mock
@@ -76,12 +99,21 @@ class DetectorConfig:
     # requisicao, Host, tamanho). O Nginx sempre os registra; com False o LLM
     # recebe exatamente os campos do detector original.
     rich_log: bool = False
+    # Prompt endurecido: logs entre delimitadores <UNTRUSTED_LOGS> (defesa
+    # contra prompt injection), criterios de evidencia benigna x maliciosa e
+    # campo "confianca" (0..1) na resposta.
+    llm_hardened_prompt: bool = False
+    # Bloqueia so se confianca >= limiar (None = sem filtro; sem o campo na
+    # resposta, a decisao e descartada).
+    llm_min_confidence: float | None = None
 
     # --- Mitigacao (#18) -----------------------------------------------------
     enforcement: str = "active"  # active | log_only | ttl
     ttl_s: float = 120.0
     nginx_container: str = "nginx-proxy"
     blocklist_path: str = "blocklist.conf"
+    # IPs/redes que nunca sao bloqueados (gateway, infraestrutura), ex.: ["172.30.0.1"]
+    allowlist_ips: list[str] = field(default_factory=list)
 
     # --- Knowledge Graph (#13 fases 1-3) -------------------------------------
     knowledge_graph: bool = False
@@ -107,6 +139,16 @@ class DetectorConfig:
     gnn_warmup_s: float = 60.0  # treino so com trafego benigno (antes do ataque)
     gnn_quantile: float = 0.99
     gnn_slice_s: float = 10.0
+    # Correcao do DOMINANT (FPR 0,50-0,85 no piloto): limiar calibrado em fatias
+    # do aquecimento fora do treino, regularizacao (weight decay, dropout,
+    # early stopping), persistencia (o IP precisa ficar acima do limiar por
+    # gnn_consecutive_slices fatias) e features lexicas nos nos.
+    gnn_safe: bool = False
+    gnn_holdout_frac: float = 0.25
+    gnn_weight_decay: float = 1e-3
+    gnn_dropout: float = 0.2
+    gnn_patience: int = 20
+    gnn_consecutive_slices: int = 2
 
     # --- Telemetria de conexoes (#17 Slowloris) ------------------------------
     conn_telemetry: bool = False
@@ -123,11 +165,13 @@ class DetectorConfig:
         choices = {
             "log_buffer": {"elasticsearch", "redis", "jsonl"},
             "pipeline": {"hybrid", "observe"},
-            "layer1": {"iforest", "none"},
+            "layer1": {"iforest", "lof", "ocsvm", "none"},
             "llm_backend": {"openrouter", "mock"},
             "enforcement": {"active", "log_only", "ttl"},
             "kg_backend": {"neo4j", "memory"},
             "iforest_fit": {"baseline_csv", "warmup"},
+            "iforest_feature_set": {"basic", "lexical", "windowed"},
+            "context_mode": {"raw", "ranked_summary"},
         }
         for name, allowed in choices.items():
             value = getattr(self, name)
@@ -135,6 +179,21 @@ class DetectorConfig:
                 raise ValueError(f"{name}={value!r} invalido; opcoes: {sorted(allowed)}")
         if self.log_buffer == "jsonl" and not self.jsonl_path:
             raise ValueError("log_buffer=jsonl exige jsonl_path")
+        if self.iforest_feature_set != "basic" and self.iforest_fit != "warmup":
+            raise ValueError("iforest_feature_set lexical/windowed exige iforest_fit: warmup "
+                             "(o trafego_base.csv so tem as 3 features basicas)")
+        if self.iforest_threshold_margin_iqr < 0:
+            raise ValueError("iforest_threshold_margin_iqr deve ser >= 0")
+        if not 0.0 <= self.iforest_cal_split < 1.0:
+            raise ValueError("iforest_cal_split deve estar em [0, 1)")
+        if not 0.0 <= self.gnn_holdout_frac < 1.0:
+            raise ValueError("gnn_holdout_frac deve estar em [0, 1)")
+        if self.llm_min_confidence is not None and not 0.0 <= self.llm_min_confidence <= 1.0:
+            raise ValueError("llm_min_confidence deve estar em [0, 1]")
+        import ipaddress
+
+        for item in self.allowlist_ips:
+            ipaddress.ip_network(item, strict=False)  # ValueError se invalido
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)

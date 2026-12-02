@@ -32,7 +32,7 @@ import pandas as pd
 KEY_METRICS = [
     "llm_calls", "tokens_total", "cost_total", "latency_mean", "latency_p95", "logs_to_llm_ratio",
     "detected", "ttm_s", "attack_ip_recall", "fp_ips", "window_precision", "window_recall", "window_f1",
-    "ip_accuracy", "attack_block_rate", "benign_block_rate", "kg_decisions",
+    "ip_accuracy", "attack_block_rate", "benign_block_rate", "kg_decisions", "confidence_gated",
     "iforest_precision", "iforest_recall", "iforest_f1", "iforest_fpr", "iforest_auc_roc",
     "gnn_recall", "gnn_fpr", "layer1_recall", "layer1_fpr",
     "cpu_total_mean", "mem_total_max_mb", "detector_cpu_mean", "detector_mem_max_mb",
@@ -85,6 +85,8 @@ def run_metrics(rdir: str) -> dict[str, Any]:
     m["latency_mean"] = float(lat.mean()) if len(lat) else np.nan
     m["latency_p95"] = float(lat.quantile(0.95)) if len(lat) else np.nan
     m["kg_decisions"] = int((win["decision_source"] == "kg").sum()) if not win.empty else 0
+    m["confidence_gated"] = (int(win["confidence_gated"].map(lambda v: str(v).lower() == "true").sum())
+                             if "confidence_gated" in win else 0)
     total_logs = len(l1)
     sent = float(win["n_logs_sent"].fillna(0).sum()) if not win.empty else 0.0
     m["logs_total"] = total_logs
@@ -130,15 +132,20 @@ def run_metrics(rdir: str) -> dict[str, Any]:
 
         # ---- Camada 1 (#20)
         y = (labelled["label"] == "attack").astype(int).to_numpy()
-        if labelled["iforest_pred"].notna().any():
-            m.update(_binary(y, labelled["iforest_pred"].fillna(0).astype(int).to_numpy(), "iforest"))
+        # so logs com predicao: modelos treinados no aquecimento (features
+        # lexical/windowed) nao tem predicao antes de existir o modelo
+        scored = labelled[labelled["iforest_pred"].notna()]
+        if len(scored):
+            ys = (scored["label"] == "attack").astype(int).to_numpy()
+            m.update(_binary(ys, scored["iforest_pred"].astype(int).to_numpy(), "iforest"))
             try:
                 from sklearn.metrics import average_precision_score, roc_auc_score
 
-                if 0 < y.sum() < len(y):
-                    score = -labelled["iforest_score"].to_numpy()
-                    m["iforest_auc_roc"] = float(roc_auc_score(y, score))
-                    m["iforest_auc_pr"] = float(average_precision_score(y, score))
+                ok = scored["iforest_score"].notna().to_numpy()
+                ys, score = ys[ok], -scored.loc[ok, "iforest_score"].to_numpy()
+                if 0 < ys.sum() < len(ys):
+                    m["iforest_auc_roc"] = float(roc_auc_score(ys, score))
+                    m["iforest_auc_pr"] = float(average_precision_score(ys, score))
             except ImportError:
                 pass
         if "gnn_pred" in labelled and labelled["gnn_pred"].notna().any():
@@ -332,7 +339,7 @@ def plot(df: pd.DataFrame, summary: pd.DataFrame, outdir: str, metrics: list[str
         l1 = l1[l1["label"].isin(["attack", "benign"])]
         fig, ax = plt.subplots(figsize=(6, 4))
         for lab, color in (("benign", "#1f77b4"), ("attack", "#d62728")):
-            ax.hist(l1.loc[l1["label"] == lab, "iforest_score"], bins=60, alpha=0.6, label=lab, color=color, density=True)
+            ax.hist(l1.loc[l1["label"] == lab, "iforest_score"].dropna(), bins=60, alpha=0.6, label=lab, color=color, density=True)
         ax.axvline(0, color="k", ls="--", lw=1)
         ax.set_xlabel("decision_function do iForest (< 0 = anomalia)")
         ax.set_title(f"Escores do iForest por rótulo — {scen}")
