@@ -236,7 +236,7 @@ class Detector:
                     self.enforcer.block(ip, "kg", self.window_id)
                 log.warning("[KG] assinatura conhecida (sim=%.2f) -> %s", sim, ip)
                 return
-        decision = self.analyst.analyze([llm_view(r) for r in sent])
+        decision = self.analyst.analyze([llm_view(r) for r in sent], window_id=self.window_id)
         self.record_decision(row, decision, "llm", sent)
         if self.kg is not None and decision.status == "ok" and not decision.attack_detected:
             self.kg.benign_feedback(sent, self.clock.now())
@@ -288,7 +288,8 @@ class Detector:
             "n_benign_logs": sum(self.labeler(p["remote_addr"]) == "benign" for p in profiles),
             "n_anomalies": len(profiles), "model_requested": self.cfg.model,
         }
-        decision = self.analyst.analyze(profiles, header="Long-horizon behavioural profiles (knowledge graph)")
+        decision = self.analyst.analyze(profiles, header="Long-horizon behavioural profiles (knowledge graph)",
+                                         window_id=self.window_id)
         self.record_decision(row, decision, "kg_hunt", [])
 
     # ----------------------------------------------------------------- final
@@ -303,6 +304,8 @@ class Detector:
         })
         if self.kg is not None:
             self.kg.close()
+        if self.analyst is not None:
+            self.analyst.close()
         self.recorder.close()
         if self.docker_enabled and self.cfg.enforcement != "log_only":
             try:

@@ -76,6 +76,9 @@ class DetectorConfig:
     # requisicao, Host, tamanho). O Nginx sempre os registra; com False o LLM
     # recebe exatamente os campos do detector original.
     rich_log: bool = False
+    # Grava cada payload enviado ao LLM (prompt completo) e a resposta crua
+    # correspondente em "<output_dir>/prompts.jsonl" (um por janela/hunt).
+    log_prompts: bool = False
 
     # --- Mitigacao (#18) -----------------------------------------------------
     enforcement: str = "active"  # active | log_only | ttl

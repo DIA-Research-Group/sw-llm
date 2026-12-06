@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 from collections import Counter
 from dataclasses import dataclass, field
@@ -94,6 +95,11 @@ class LLMAnalyst:
         self.api_key = os.getenv("OPENROUTER_API_KEY")
         if cfg.llm_backend == "openrouter" and not self.api_key:
             raise RuntimeError("OPENROUTER_API_KEY ausente (use llm_backend: mock para testes)")
+        self._prompts_lock = threading.Lock()
+        self._prompts_fh = None
+        if getattr(cfg, "log_prompts", False):
+            os.makedirs(cfg.output_dir, exist_ok=True)
+            self._prompts_fh = open(os.path.join(cfg.output_dir, "prompts.jsonl"), "a", encoding="utf-8")
 
     def build_payload(self, context: list[dict[str, Any]], header: str = "Observability Data") -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -111,10 +117,26 @@ class LLMAnalyst:
             payload["seed"] = self.cfg.seed
         return payload
 
-    def analyze(self, context: list[dict[str, Any]], header: str = "Observability Data") -> Decision:
+    def analyze(self, context: list[dict[str, Any]], header: str = "Observability Data",
+                window_id: Any = None) -> Decision:
         payload = self.build_payload(context, header)
-        if self.cfg.llm_backend == "mock":
-            return self._mock(context, payload)
+        decision = self._mock(context, payload) if self.cfg.llm_backend == "mock" else self._request(payload)
+        if self._prompts_fh is not None:
+            self._log_prompt(window_id, payload, decision)
+        return decision
+
+    def _log_prompt(self, window_id: Any, payload: dict[str, Any], decision: Decision) -> None:
+        rec = {"window_id": window_id, "payload": payload, "raw": decision.raw,
+               "status": decision.status, "error": decision.error}
+        with self._prompts_lock:
+            self._prompts_fh.write(json.dumps(rec, default=str) + "\n")
+            self._prompts_fh.flush()
+
+    def close(self) -> None:
+        if self._prompts_fh is not None:
+            self._prompts_fh.close()
+
+    def _request(self, payload: dict[str, Any]) -> Decision:
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
         start = time.time()
         resp = None
