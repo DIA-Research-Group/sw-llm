@@ -246,3 +246,29 @@ def test_connection_error_retries(monkeypatch):
     monkeypatch.setattr(layer2.time, "sleep", lambda s: None)
     d = layer2.LLMAnalyst(DetectorConfig(llm_backend="openrouter")).analyze([{"remote_addr": "1.2.3.4"}])
     assert calls["n"] == 3 and d.status == "http_error"
+
+
+def test_log_prompts_flag(tmp_path):
+    """log_prompts=True grava payload+resposta crua em prompts.jsonl; default nao grava nada."""
+    from ips import layer2
+
+    out = tmp_path / "run"
+    cfg_on = DetectorConfig(llm_backend="mock", output_dir=str(out), log_prompts=True)
+    analyst = layer2.LLMAnalyst(cfg_on)
+    analyst.analyze([{"remote_addr": "1.2.3.4"}], window_id=7)
+    analyst.close()
+
+    prompts_path = out / "prompts.jsonl"
+    assert prompts_path.exists()
+    lines = prompts_path.read_text().strip().splitlines()
+    assert len(lines) == 1
+    rec = json.loads(lines[0])
+    assert rec["window_id"] == 7
+    assert rec["payload"]["messages"][0]["role"] == "system"
+    assert rec["status"] == "ok"
+    assert rec["raw"]
+
+    out_off = tmp_path / "run_off"
+    cfg_off = DetectorConfig(llm_backend="mock", output_dir=str(out_off))
+    layer2.LLMAnalyst(cfg_off).analyze([{"remote_addr": "1.2.3.4"}])
+    assert not (out_off / "prompts.jsonl").exists()
